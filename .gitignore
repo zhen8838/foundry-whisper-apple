@@ -1,0 +1,25 @@
+__pycache__/
+.ruff_cache/
+.DS_Store
+/research/
+/benchmarks/
+/tools/
+/OPTIMIZATIONS.md
+# Weights, audio, caches and device dumps stay on disk, out of git.
+data/
+cache/
+*.npy
+*.npz
+*.pt
+*.hwx
+*.bin
+*.mlmodelc/
+*.mlpackage/
+*.metallib
+*.dylib
+*.so
+*.air
+build/
+dist/
+*.egg-info/
+.venv/
