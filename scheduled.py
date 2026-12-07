@@ -4,11 +4,15 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from tilefoundry.dsl import (
+    B,
     BinaryKind,
     ConstTensor,
+    DType,
     Layout,
     Mesh,
     ReduceKind,
+    S,
+    ShardLayout,
     T,
     Tensor,
     Topology,
@@ -16,11 +20,12 @@ from tilefoundry.dsl import (
     module,
     tf,
 )
-from tilefoundry_apple import ane
+from tilefoundry_apple import ane, metal
 
 from model import (
     CHANNELS,
     EPSILON,
+    HEADS,
     HIDDEN,
     MEL_SHAPE,
     PITCH,
@@ -138,6 +143,60 @@ class PostAttentionSchedule:
 
 
 SCHEDULES = {"PreAttention": PreAttentionSchedule, "PostAttention": PostAttentionSchedule}
+
+
+METAL_TARGET = metal.Target("apple.m2_pro.gpu")
+METAL_SIMDGROUPS = 4
+METAL_KEYS = 16
+METAL_LD = METAL_KEYS + 4
+METAL_TG = Topology("threadgroup", 48 * HEADS)
+METAL_TH = Topology("thread", METAL_SIMDGROUPS * 32)
+METAL_LANE_MESH = Mesh((METAL_TH,), layout=Layout(((METAL_SIMDGROUPS, 32),), ((32, 1),)))
+METAL_LANES = ShardLayout(Layout((METAL_SIMDGROUPS, 32), (0, 0)), (S(0), S(1)), METAL_LANE_MESH)
+METAL_UNIFORM = ShardLayout(Layout((), ()), (B(),), METAL_LANE_MESH)
+
+# Shared IOSurface layout with ANE: channel stride == PITCH (1,536 fp16 = 12 * 128).
+GpuQTile = Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", Layout((METAL_SIMDGROUPS, 8, 8), (8, PITCH, 1)), "gmem"]
+GpuKVBlock = Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", Layout((METAL_SIMDGROUPS, 8, 8), (0, METAL_LD, 1)), "smem"]
+GpuOutTile = Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", Layout((METAL_SIMDGROUPS, 8, 8), (8, PITCH, 1)), "gmem"]
+
+
+@module(entry="attention", target=METAL_TARGET, topologies=(METAL_TG, METAL_TH))
+class AttentionSchedule:
+    @func
+    def attention(
+        q_tile: GpuQTile,
+        k_block: GpuKVBlock,
+        v_block: GpuKVBlock,
+        row_stat: Tensor[(METAL_SIMDGROUPS, 32), "f32", METAL_LANES, "rmem"],
+        xor1: Tensor[(), "u16", METAL_UNIFORM, "rmem"],
+        xor8: Tensor[(), "u16", METAL_UNIFORM, "rmem"],
+    ):
+        with Mesh(("thread",), layout=Layout(((METAL_SIMDGROUPS, 2, 4, 2, 2),), ((32, 1, 2, 8, 16),))) as simd:
+            frag = ShardLayout(
+                Layout((METAL_SIMDGROUPS, (2, 4), (2, 2, 2)), (0, (0, 0), (0, 0, 1))),
+                (S(0), S(4), S(2), S(3), S(1)),
+                simd,
+            )
+            qf = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", frag, "rmem"]), q_tile),
+                             op=T.metal.ldmatrix(dtype=DType.f16, transpose=True))
+            kf = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", frag, "rmem"]), k_block),
+                             op=T.metal.ldmatrix(dtype=DType.f16))
+            vf = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", frag, "rmem"]), v_block),
+                             op=T.metal.ldmatrix(dtype=DType.f16, transpose=True))
+            sf = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", frag, "rmem"]), qf, kf),
+                             op=T.metal.matmul(dtype=DType.f16))
+            acc = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 8, 8), "f16", frag, "rmem"]), sf, vf),
+                              op=T.metal.matmul(dtype=DType.f16))
+            acc = tf.schedule((acc, sf, vf, acc), op=T.metal.mma(dtype=DType.f16))
+            out = tf.schedule((tf.empty(GpuOutTile), acc), op=T.metal.stmatrix(dtype=DType.f16, transpose=True))
+        with Mesh(("thread",), layout=Layout(((METAL_SIMDGROUPS, 32),), ((32, 1),))) as lanes_mesh:
+            lanes = ShardLayout(Layout((METAL_SIMDGROUPS, 32), (0, 0)), (S(0), S(1)), lanes_mesh)
+            r1 = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 32), "f32", lanes, "rmem"]), row_stat, xor1),
+                             op=T.metal.shuffle(kind=T.metal.ShuffleKind.XOR, dtype=DType.f32))
+            r2 = tf.schedule((tf.empty(Tensor[(METAL_SIMDGROUPS, 32), "f32", lanes, "rmem"]), r1, xor8),
+                             op=T.metal.shuffle(kind=T.metal.ShuffleKind.XOR, dtype=DType.f32))
+        return out, r2
 
 
 def make_ane(kind):

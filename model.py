@@ -1,8 +1,9 @@
 """Whisper large-v3-turbo encoder HIR and the D17 activation boundary."""
 
 from tilefoundry import func, module
-from tilefoundry.dsl import ConstTensor, ModuleList, Tensor, tf
+from tilefoundry.dsl import ConstTensor, Mesh, ModuleList, Tensor, Topology, tf
 from tilefoundry.ir import types
+from tilefoundry_apple import ane
 
 CHANNELS, HIDDEN, ROWS, TILE = 1280, 5120, 12, 128
 TOKENS, FRAMES, HEADS, LAYERS = 1500, 3000, 20, 32
@@ -10,10 +11,63 @@ HEAD_DIM = CHANNELS // HEADS
 PITCH = ROWS * TILE
 EPSILON = float.fromhex("0x1.5p-17")
 SCALE = HEAD_DIM ** -0.25
+ATTN_SCALE = HEAD_DIM ** -0.5
 MEL_SHAPE = (1, 128, 1, FRAMES)
 FEATURE_SHAPE = (1, CHANNELS, 1, TOKENS)
 POSITION_LAYOUT = types.Layout(FEATURE_SHAPE, (CHANNELS * TOKENS, TOKENS, TOKENS, 1))
 SURFACE_SHAPE = (1, CHANNELS, ROWS, TILE)
+
+ANE_TARGET = ane.Target("apple.m2_pro.ane")
+ANE_ENGINES = (Topology("engine", 1),)
+
+
+@module(entry="layer", target=ANE_TARGET, topologies=ANE_ENGINES)
+class EncoderLayer:
+    """Monolithic encoder layer HIR matching WhisperKit's 1x1-conv graph before splitting."""
+
+    @func
+    def layer(
+        x: Tensor[FEATURE_SHAPE, "f16"],
+        g1: ConstTensor[(CHANNELS,), "f16"], b1: ConstTensor[(CHANNELS,), "f16"],
+        w_q: ConstTensor[(CHANNELS, CHANNELS, 1, 1), "f16"], b_q: ConstTensor[(CHANNELS,), "f16"],
+        w_k: ConstTensor[(CHANNELS, CHANNELS, 1, 1), "f16"], b_k: ConstTensor[(CHANNELS,), "f16"],
+        w_v: ConstTensor[(CHANNELS, CHANNELS, 1, 1), "f16"], b_v: ConstTensor[(CHANNELS,), "f16"],
+        w_o: ConstTensor[(CHANNELS, CHANNELS, 1, 1), "f16"], b_o: ConstTensor[(CHANNELS,), "f16"],
+        g2: ConstTensor[(CHANNELS,), "f16"], b2: ConstTensor[(CHANNELS,), "f16"],
+        w_fc1: ConstTensor[(HIDDEN, CHANNELS, 1, 1), "f16"], b_fc1: ConstTensor[(HIDDEN,), "f16"],
+        w_fc2: ConstTensor[(CHANNELS, HIDDEN, 1, 1), "f16"], b_fc2: ConstTensor[(CHANNELS,), "f16"],
+    ):
+        with Mesh(("engine",), layout=(1,), names=("engine",)):
+            tokens = tf.transpose(x, perm=(0, 2, 3, 1))
+            norm1 = tf.transpose(tf.layer_norm(tokens, g1, b1, axis=3, eps=EPSILON), perm=(0, 3, 1, 2))
+            q = tf.conv2d(norm1, w_q, b_q, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)
+            k = tf.conv2d(norm1, w_k, b_k, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)
+            v = tf.conv2d(norm1, w_v, b_v, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)
+
+            qh = tf.transpose(tf.reshape(q, new_shape=(1, HEADS, HEAD_DIM, TOKENS)), perm=(0, 1, 3, 2))
+            kh = tf.reshape(k, new_shape=(1, HEADS, HEAD_DIM, TOKENS))
+            vh = tf.transpose(tf.reshape(v, new_shape=(1, HEADS, HEAD_DIM, TOKENS)), perm=(0, 1, 3, 2))
+            scores = tf.matmul(qh, kh) * tf.cast(ATTN_SCALE, dtype="f16")
+            probs = tf.softmax(scores, axis=-1)
+            attn = tf.reshape(tf.transpose(tf.matmul(probs, vh), perm=(0, 1, 3, 2)), new_shape=FEATURE_SHAPE)
+
+            skip = x + tf.conv2d(attn, w_o, b_o, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)
+            norm2 = tf.transpose(tf.layer_norm(tf.transpose(skip, perm=(0, 2, 3, 1)), g2, b2, axis=3, eps=EPSILON), perm=(0, 3, 1, 2))
+            hidden = tf.gelu(tf.conv2d(norm2, w_fc1, b_fc1, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1))
+            return skip + tf.conv2d(hidden, w_fc2, b_fc2, stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)
+
+
+@module(entry="scores", target=ANE_TARGET, topologies=ANE_ENGINES)
+class Scores:
+    """Single-head QK^T placed in ANE L2 to check on-chip capacity."""
+
+    @func
+    def scores(
+        q: Tensor[(1, 1, TOKENS, HEAD_DIM), "f16", "smem"],
+        k: Tensor[(1, 1, HEAD_DIM, TOKENS), "f16", "smem"],
+    ):
+        with Mesh(("engine",), layout=(1,), names=("engine",)):
+            return tf.matmul(q, k)
 
 
 @module(entry="forward")
